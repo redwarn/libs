@@ -16,10 +16,15 @@ limitations under the License.
 */
 
 #include <sys/wait.h>
+#include <sys/poll.h>
+#include <signal.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <string>
 #include <sstream>
 #include <cstring>
+#include <cerrno>
+#include <chrono>
 
 #include <libscap/engine/gvisor/gvisor.h>
 
@@ -27,47 +32,206 @@ namespace scap_gvisor {
 
 namespace runsc {
 
+namespace {
+
+constexpr std::chrono::seconds runsc_timeout = std::chrono::seconds(30);
+
+void split_lines(const std::string &input, std::vector<std::string> &output) {
+	std::stringstream ss(input);
+	std::string line;
+
+	while(std::getline(ss, line)) {
+		output.emplace_back(line);
+	}
+}
+
+void set_nonblock(int fd) {
+	int flags = fcntl(fd, F_GETFL, 0);
+	if(flags >= 0) {
+		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	}
+}
+
+void read_available(int fd, std::string &output, bool &open) {
+	char buf[4096];
+
+	while(true) {
+		ssize_t len = read(fd, buf, sizeof(buf));
+		if(len > 0) {
+			output.append(buf, static_cast<size_t>(len));
+			continue;
+		}
+
+		if(len == 0) {
+			close(fd);
+			open = false;
+			return;
+		}
+
+		if(errno == EINTR) {
+			continue;
+		}
+
+		if(errno == EAGAIN || errno == EWOULDBLOCK) {
+			return;
+		}
+
+		close(fd);
+		open = false;
+		return;
+	}
+}
+
+void close_if_valid(int fd) {
+	if(fd >= 0) {
+		close(fd);
+	}
+}
+
+}  // namespace
+
 result runsc(char *argv[]) {
 	result res;
-	int pipefds[2];
+	int stdout_pipe[2] = {-1, -1};
+	int stderr_pipe[2] = {-1, -1};
 
-	int ret = pipe(pipefds);
-	if(ret) {
+	if(pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
+		res.error = errno;
+		res.error_message = strerror(errno);
+		close_if_valid(stdout_pipe[0]);
+		close_if_valid(stdout_pipe[1]);
+		close_if_valid(stderr_pipe[0]);
+		close_if_valid(stderr_pipe[1]);
 		return res;
 	}
 
-	pid_t pid = vfork();
+	pid_t pid = fork();
 	if(pid > 0) {
-		int status;
+		close(stdout_pipe[1]);
+		close(stderr_pipe[1]);
+		set_nonblock(stdout_pipe[0]);
+		set_nonblock(stderr_pipe[0]);
 
-		close(pipefds[1]);
-		wait(&status);
-		if(!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-			res.error = status;
-			return res;
+		bool stdout_open = true;
+		bool stderr_open = true;
+		bool child_exited = false;
+		int status = 0;
+		std::string stdout_data;
+		std::string stderr_data;
+		auto deadline = std::chrono::steady_clock::now() + runsc_timeout;
+
+		while(stdout_open || stderr_open || !child_exited) {
+			if(!child_exited) {
+				pid_t wait_res = waitpid(pid, &status, WNOHANG);
+				if(wait_res == pid) {
+					child_exited = true;
+				} else if(wait_res < 0 && errno != EINTR) {
+					child_exited = true;
+					res.error = errno;
+					res.error_message = strerror(errno);
+				}
+			}
+
+			if(!child_exited && std::chrono::steady_clock::now() > deadline) {
+				kill(pid, SIGKILL);
+				waitpid(pid, &status, 0);
+				child_exited = true;
+				res.error = ETIMEDOUT;
+				res.error_message = "runsc command timed out";
+			}
+
+			struct pollfd fds[2];
+			nfds_t nfds = 0;
+			if(stdout_open) {
+				fds[nfds].fd = stdout_pipe[0];
+				fds[nfds].events = POLLIN | POLLHUP | POLLERR;
+				fds[nfds].revents = 0;
+				nfds++;
+			}
+			if(stderr_open) {
+				fds[nfds].fd = stderr_pipe[0];
+				fds[nfds].events = POLLIN | POLLHUP | POLLERR;
+				fds[nfds].revents = 0;
+				nfds++;
+			}
+
+			if(nfds == 0) {
+				usleep(10000);
+				continue;
+			}
+
+			int poll_res = poll(fds, nfds, 100);
+			if(poll_res < 0) {
+				if(errno == EINTR) {
+					continue;
+				}
+				res.error = errno;
+				res.error_message = strerror(errno);
+				if(!child_exited) {
+					kill(pid, SIGKILL);
+					waitpid(pid, &status, 0);
+					child_exited = true;
+				}
+				break;
+			}
+
+			nfds_t idx = 0;
+			if(stdout_open) {
+				if(fds[idx].revents != 0) {
+					read_available(stdout_pipe[0], stdout_data, stdout_open);
+				}
+				idx++;
+			}
+			if(stderr_open) {
+				if(fds[idx].revents != 0) {
+					read_available(stderr_pipe[0], stderr_data, stderr_open);
+				}
+			}
 		}
 
-		std::string line;
-
-		char buf[512] = {0};
-		std::stringstream ss;
-		size_t len;
-
-		// Read until EOF
-		while((len = read(pipefds[0], buf, sizeof(buf) - 1)) != 0) {
-			ss << buf;
-			// Be smart: only reset first len bytes
-			memset(buf, 0, len);
+		if(stdout_open) {
+			close(stdout_pipe[0]);
+		}
+		if(stderr_open) {
+			close(stderr_pipe[0]);
 		}
 
-		while(std::getline(ss, line)) {
-			res.output.emplace_back(line);
+		split_lines(stdout_data, res.output);
+		if(!stderr_data.empty()) {
+			if(!res.error_message.empty()) {
+				res.error_message += ": ";
+				res.error_message += stderr_data;
+			} else {
+				res.error_message = stderr_data;
+			}
 		}
-	} else {
-		close(pipefds[0]);
-		dup2(pipefds[1], STDOUT_FILENO);
+
+		if(res.error == 0) {
+			if(WIFEXITED(status)) {
+				res.error = WEXITSTATUS(status);
+			} else if(WIFSIGNALED(status)) {
+				res.error = 128 + WTERMSIG(status);
+			} else {
+				res.error = status;
+			}
+		}
+	} else if(pid == 0) {
+		close(stdout_pipe[0]);
+		close(stderr_pipe[0]);
+		dup2(stdout_pipe[1], STDOUT_FILENO);
+		dup2(stderr_pipe[1], STDERR_FILENO);
+		close(stdout_pipe[1]);
+		close(stderr_pipe[1]);
 		execvp("runsc", argv);
-		exit(1);
+		perror("execvp runsc");
+		_exit(127);
+	} else {
+		res.error = errno;
+		res.error_message = strerror(errno);
+		close_if_valid(stdout_pipe[0]);
+		close_if_valid(stdout_pipe[1]);
+		close_if_valid(stderr_pipe[0]);
+		close_if_valid(stderr_pipe[1]);
 	}
 
 	return res;
@@ -83,7 +247,7 @@ result list(const std::string &root_path) {
 	result res;
 	std::vector<std::string> running_sandboxes;
 
-	const char *argv[] = {"runsc", "--root", root_path.c_str(), "list", NULL};
+	const char *argv[] = {"runsc", "--root", root_path.c_str(), "list", "-sandbox", NULL};
 
 	res = runsc((char **)argv);
 	if(res.error) {

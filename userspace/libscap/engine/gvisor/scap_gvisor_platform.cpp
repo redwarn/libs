@@ -27,6 +27,17 @@ namespace scap_gvisor {
 
 uint32_t platform::get_threadinfos(uint64_t *n, const scap_threadinfo **tinfos) {
 	runsc::result sandboxes_res = runsc::list(m_root_path);
+	if(sandboxes_res.error != 0) {
+		*tinfos = NULL;
+		*n = 0;
+		if(!sandboxes_res.error_message.empty()) {
+			return scap_errprintf(m_lasterr,
+			                      0,
+			                      "Error listing running sandboxes: %s",
+			                      sandboxes_res.error_message.c_str());
+		}
+		return scap_errprintf(m_lasterr, 0, "Error listing running sandboxes");
+	}
 	std::vector<std::string> &sandboxes = sandboxes_res.output;
 
 	m_threadinfos_threads.clear();

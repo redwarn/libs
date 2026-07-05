@@ -27,6 +27,11 @@ limitations under the License.
 #include <vector>
 #include <fstream>
 #include <sstream>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <thread>
 
 #include <libscap/engine/gvisor/gvisor.h>
 #include "pkg/sentry/seccheck/points/common.pb.h"
@@ -43,6 +48,10 @@ constexpr uint32_t max_ready_sandboxes = 32;
 constexpr size_t max_message_size = 300 * 1024;
 constexpr size_t initial_event_buffer_size = 32;
 constexpr int listen_backlog_size = 128;
+constexpr uint32_t default_runsc_list_retries = 60;
+constexpr uint32_t default_runsc_trace_create_retries = 5;
+constexpr uint32_t default_runsc_retry_sleep_ms = 1000;
+constexpr size_t max_runsc_error_message_len = 2048;
 const std::string default_root_path = "/var/run/docker/runtime-runc/moby";
 
 static const char *const gvisor_counters_stats_names[] = {
@@ -51,6 +60,126 @@ static const char *const gvisor_counters_stats_names[] = {
         [scap_gvisor::stats::GVISOR_N_DROPS_BUFFER_TOTAL] = "n_drops_buffer_total",
         [scap_gvisor::stats::GVISOR_N_DROPS] = "n_drops",
 };
+
+static uint32_t get_env_u32(const char *name, uint32_t default_value) {
+	const char *value = getenv(name);
+	if(value == nullptr || value[0] == '\0') {
+		return default_value;
+	}
+
+	char *end = nullptr;
+	unsigned long parsed = strtoul(value, &end, 10);
+	if(end == value || *end != '\0' || parsed > UINT32_MAX) {
+		return default_value;
+	}
+
+	return static_cast<uint32_t>(parsed);
+}
+
+static std::string truncate_runsc_error(std::string error) {
+	if(error.size() <= max_runsc_error_message_len) {
+		return error;
+	}
+
+	error.resize(max_runsc_error_message_len);
+	error += "...";
+	return error;
+}
+
+static std::string runsc_error_summary(const std::string &operation,
+                                       const runsc::result &res) {
+	std::ostringstream ss;
+	ss << operation;
+	if(res.error != 0) {
+		ss << " failed with exit status " << res.error;
+	}
+	if(!res.error_message.empty()) {
+		ss << ": " << truncate_runsc_error(res.error_message);
+	}
+	return ss.str();
+}
+
+static void log_runsc_warning(const std::string &operation, const runsc::result &res) {
+	fprintf(stderr, "Warning: %s\n", runsc_error_summary(operation, res).c_str());
+}
+
+static void sleep_before_runsc_retry() {
+	uint32_t sleep_ms =
+	        get_env_u32("FALCO_GVISOR_RUNSC_RETRY_SLEEP_MS", default_runsc_retry_sleep_ms);
+	std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+}
+
+static runsc::result list_sandboxes_with_retries(const std::string &root_path,
+                                                 const std::string &operation) {
+	uint32_t max_attempts =
+	        get_env_u32("FALCO_GVISOR_RUNSC_LIST_RETRIES", default_runsc_list_retries);
+	uint32_t attempt = 1;
+	runsc::result res;
+
+	while(max_attempts == 0 || attempt <= max_attempts) {
+		res = runsc::list(root_path);
+		if(res.error == 0) {
+			if(!res.error_message.empty()) {
+				log_runsc_warning(operation, res);
+			}
+			return res;
+		}
+
+		log_runsc_warning(operation + " attempt " + std::to_string(attempt), res);
+		if(max_attempts != 0 && attempt == max_attempts) {
+			return res;
+		}
+
+		attempt++;
+		sleep_before_runsc_retry();
+	}
+
+	return res;
+}
+
+static bool contains_sandbox(const std::vector<std::string> &sandboxes,
+                             const std::string &sandbox) {
+	return std::find(sandboxes.begin(), sandboxes.end(), sandbox) != sandboxes.end();
+}
+
+static int32_t create_trace_with_retries(const std::string &root_path,
+                                         const std::string &trace_session_path,
+                                         const std::string &sandbox,
+                                         bool force,
+                                         char *lasterr) {
+	uint32_t max_attempts = get_env_u32("FALCO_GVISOR_RUNSC_TRACE_CREATE_RETRIES",
+	                                   default_runsc_trace_create_retries);
+	uint32_t attempt = 1;
+	runsc::result res;
+
+	while(max_attempts == 0 || attempt <= max_attempts) {
+		res = runsc::trace_create(root_path, trace_session_path, sandbox, force);
+		if(res.error == 0) {
+			if(!res.error_message.empty()) {
+				log_runsc_warning("runsc trace create for sandbox " + sandbox, res);
+			}
+			return SCAP_SUCCESS;
+		}
+
+		runsc::result sandboxes_res = runsc::list(root_path);
+		if(sandboxes_res.error == 0 && !contains_sandbox(sandboxes_res.output, sandbox)) {
+			return SCAP_SUCCESS;
+		}
+
+		log_runsc_warning("runsc trace create for sandbox " + sandbox + " attempt " +
+		                          std::to_string(attempt),
+		                  res);
+		if(max_attempts != 0 && attempt == max_attempts) {
+			break;
+		}
+
+		attempt++;
+		sleep_before_runsc_retry();
+	}
+
+	std::string error = runsc_error_summary("Cannot create session for sandbox " + sandbox, res);
+	return scap_errprintf(lasterr, 0, "%s", error.c_str());
+}
 
 sandbox_entry::sandbox_entry() {
 	m_buf.buf = nullptr;
@@ -268,9 +397,12 @@ int32_t engine::start_capture() {
 	// Retrieve all running sandboxes
 	// We will need to recreate a session for each of them
 	//
-	runsc::result exisiting_sandboxes_res = runsc::list(m_root_path);
+	runsc::result exisiting_sandboxes_res =
+	        list_sandboxes_with_retries(m_root_path, "runsc list during gVisor capture start");
 	if(exisiting_sandboxes_res.error) {
-		return scap_errprintf(m_lasterr, 0, "Error listing running sandboxes");
+		std::string error =
+		        runsc_error_summary("Error listing running sandboxes", exisiting_sandboxes_res);
+		return scap_errprintf(m_lasterr, 0, "%s", error.c_str());
 	}
 	std::vector<std::string> &existing_sandboxes = exisiting_sandboxes_res.output;
 
@@ -282,18 +414,21 @@ int32_t engine::start_capture() {
 
 	for(const auto &sandbox : existing_sandboxes) {
 		// Since they were already running, we need to force the creation
-		runsc::result trace_create_res =
-		        runsc::trace_create(m_root_path, m_trace_session_path, sandbox, true);
-		if(trace_create_res.error) {
-			// some sandboxes may not be traced, we can skip them safely
-			continue;
+		if(create_trace_with_retries(m_root_path, m_trace_session_path, sandbox, true, m_lasterr) !=
+		   SCAP_SUCCESS) {
+			stop_capture();
+			return SCAP_FAILURE;
 		}
 	}
 
 	// Catch all sandboxes that might have been created in the meantime
-	runsc::result new_sandboxes_res = runsc::list(m_root_path);
+	runsc::result new_sandboxes_res =
+	        list_sandboxes_with_retries(m_root_path, "runsc list during gVisor capture start");
 	if(new_sandboxes_res.error) {
-		return scap_errprintf(m_lasterr, 0, "Error listing running sandboxes");
+		std::string error =
+		        runsc_error_summary("Error listing running sandboxes", new_sandboxes_res);
+		stop_capture();
+		return scap_errprintf(m_lasterr, 0, "%s", error.c_str());
 	}
 	std::vector<std::string> &new_sandboxes = new_sandboxes_res.output;
 
@@ -309,11 +444,10 @@ int32_t engine::start_capture() {
 
 	// Create new session for remaining sandboxes
 	for(const auto &sandbox : new_sandboxes) {
-		runsc::result trace_create_res =
-		        runsc::trace_create(m_root_path, m_trace_session_path, sandbox, false);
-		if(trace_create_res.error) {
-			// some sandboxes may not be traced, we can skip them safely
-			continue;
+		if(create_trace_with_retries(m_root_path, m_trace_session_path, sandbox, false, m_lasterr) !=
+		   SCAP_SUCCESS) {
+			stop_capture();
+			return SCAP_FAILURE;
 		}
 	}
 
@@ -330,18 +464,24 @@ int32_t engine::stop_capture() {
 	free_sandbox_buffers();
 
 	runsc::result sandboxes_res = runsc::list(m_root_path);
+	if(sandboxes_res.error == 0 && !sandboxes_res.error_message.empty()) {
+		log_runsc_warning("runsc list during gVisor capture stop", sandboxes_res);
+	}
 	if(sandboxes_res.error) {
-		return scap_errprintf(m_lasterr, 0, "Error listing running sandboxes");
+		log_runsc_warning("Skipping gVisor trace cleanup because running sandboxes could not be "
+		                  "listed",
+		                  sandboxes_res);
+		m_capture_started = false;
+		return SCAP_SUCCESS;
 	}
 	std::vector<std::string> &sandboxes = sandboxes_res.output;
 	for(const auto &sandbox : sandboxes) {
 		// todo(loresuso): change session name when gVisor will support it
 		runsc::result trace_delete_res = runsc::trace_delete(m_root_path, "Default", sandbox);
 		if(trace_delete_res.error) {
-			return scap_errprintf(m_lasterr,
-			                      0,
-			                      "Cannot delete session for sandbox %s",
-			                      sandbox.c_str());
+			log_runsc_warning("Cannot delete gVisor trace session for sandbox " + sandbox,
+			                  trace_delete_res);
+			continue;
 		}
 	}
 

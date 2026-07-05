@@ -120,6 +120,7 @@ namespace runsc {
 struct result {
 	int error = 0;
 	std::vector<std::string> output;
+	std::string error_message;
 };
 
 result version();
