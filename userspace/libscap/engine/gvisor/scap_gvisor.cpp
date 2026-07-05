@@ -86,6 +86,21 @@ static std::string truncate_runsc_error(std::string error) {
 	return error;
 }
 
+static std::string join_runsc_output(const std::vector<std::string> &output) {
+	if(output.empty()) {
+		return "";
+	}
+
+	std::ostringstream ss;
+	for(size_t i = 0; i < output.size(); i++) {
+		if(i != 0) {
+			ss << "\\n";
+		}
+		ss << output[i];
+	}
+	return ss.str();
+}
+
 static std::string runsc_error_summary(const std::string &operation,
                                        const runsc::result &res) {
 	std::ostringstream ss;
@@ -96,6 +111,9 @@ static std::string runsc_error_summary(const std::string &operation,
 	if(!res.error_message.empty()) {
 		ss << ": " << truncate_runsc_error(res.error_message);
 	}
+	if(!res.output.empty()) {
+		ss << ": stdout: " << truncate_runsc_error(join_runsc_output(res.output));
+	}
 	return ss.str();
 }
 
@@ -103,9 +121,15 @@ static void log_runsc_warning(const std::string &operation, const runsc::result 
 	fprintf(stderr, "Warning: %s\n", runsc_error_summary(operation, res).c_str());
 }
 
-static void sleep_before_runsc_retry() {
-	uint32_t sleep_ms =
-	        get_env_u32("FALCO_GVISOR_RUNSC_RETRY_SLEEP_MS", default_runsc_retry_sleep_ms);
+static void log_runsc_info(const std::string &message) {
+	fprintf(stderr, "Info: %s\n", message.c_str());
+}
+
+static uint32_t runsc_retry_sleep_ms() {
+	return get_env_u32("FALCO_GVISOR_RUNSC_RETRY_SLEEP_MS", default_runsc_retry_sleep_ms);
+}
+
+static void sleep_before_runsc_retry(uint32_t sleep_ms) {
 	std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
 }
 
@@ -113,8 +137,13 @@ static runsc::result list_sandboxes_with_retries(const std::string &root_path,
                                                  const std::string &operation) {
 	uint32_t max_attempts =
 	        get_env_u32("FALCO_GVISOR_RUNSC_LIST_RETRIES", default_runsc_list_retries);
+	uint32_t sleep_ms = runsc_retry_sleep_ms();
 	uint32_t attempt = 1;
 	runsc::result res;
+
+	log_runsc_info(operation + " using root path '" + root_path + "' with max attempts " +
+	               (max_attempts == 0 ? std::string("unlimited") : std::to_string(max_attempts)) +
+	               " and retry sleep " + std::to_string(sleep_ms) + "ms");
 
 	while(max_attempts == 0 || attempt <= max_attempts) {
 		res = runsc::list(root_path);
@@ -122,16 +151,27 @@ static runsc::result list_sandboxes_with_retries(const std::string &root_path,
 			if(!res.error_message.empty()) {
 				log_runsc_warning(operation, res);
 			}
+			if(attempt > 1) {
+				log_runsc_info(operation + " succeeded after " + std::to_string(attempt) +
+				               " attempts with " + std::to_string(res.output.size()) +
+				               " running sandboxes");
+			}
 			return res;
 		}
 
-		log_runsc_warning(operation + " attempt " + std::to_string(attempt), res);
+		std::string attempt_label = operation + " attempt " + std::to_string(attempt);
+		if(max_attempts != 0) {
+			attempt_label += "/" + std::to_string(max_attempts);
+		}
+		log_runsc_warning(attempt_label, res);
 		if(max_attempts != 0 && attempt == max_attempts) {
+			log_runsc_warning(operation + " exhausted retries for root path '" + root_path + "'",
+			                  res);
 			return res;
 		}
 
 		attempt++;
-		sleep_before_runsc_retry();
+		sleep_before_runsc_retry(sleep_ms);
 	}
 
 	return res;
@@ -149,6 +189,7 @@ static int32_t create_trace_with_retries(const std::string &root_path,
                                          char *lasterr) {
 	uint32_t max_attempts = get_env_u32("FALCO_GVISOR_RUNSC_TRACE_CREATE_RETRIES",
 	                                   default_runsc_trace_create_retries);
+	uint32_t sleep_ms = runsc_retry_sleep_ms();
 	uint32_t attempt = 1;
 	runsc::result res;
 
@@ -174,7 +215,7 @@ static int32_t create_trace_with_retries(const std::string &root_path,
 		}
 
 		attempt++;
-		sleep_before_runsc_retry();
+		sleep_before_runsc_retry(sleep_ms);
 	}
 
 	std::string error = runsc_error_summary("Cannot create session for sandbox " + sandbox, res);
@@ -512,6 +553,7 @@ const metrics_v2 *engine::get_stats_v2(uint32_t flags, uint32_t *nstats, int32_t
 
 	/* GVISOR STATS COUNTERS */
 	for(uint32_t stat = 0; stat < scap_gvisor::stats::MAX_GVISOR_COUNTERS_STATS; stat++) {
+		stats[stat].flags = METRICS_V2_KERNEL_COUNTERS;
 		stats[stat].type = METRIC_VALUE_TYPE_U64;
 		stats[stat].unit = METRIC_VALUE_UNIT_COUNT;
 		stats[stat].metric_type = METRIC_VALUE_METRIC_TYPE_MONOTONIC;
